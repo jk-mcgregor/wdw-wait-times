@@ -1,18 +1,36 @@
 /**
  * Interactive Frontend Controller for the WDW Wait-Time Data Dashboard.
- * Reads pre-computed analytics from ./data/wdw_dashboard.json and renders
- * interactive KPIs, Chart.js time-series graphs, anomaly alerts, and SQL queries.
+ * Loads pre-computed historical analytics from ./data/wdw_dashboard.json and
+ * layers live ThemeParks.wiki /live updates every 60 seconds in the browser.
  */
+
+const LIVE_PARK_IDS = [
+  "75ea578a-adc8-4116-a54d-dccb60765ef9", // Magic Kingdom
+  "47f90d2c-e191-4239-a466-5892ef59a88b", // EPCOT
+  "288747d1-8b4f-4a64-867e-ea7c9b27bad8", // Hollywood Studios
+  "1c84a229-8862-4648-9c71-378ddd2c7693", // Animal Kingdom
+];
+
+const LIVE_POLL_INTERVAL_MS = 60_000;
 
 let dashboardData = null;
 let selectedParkId = "ALL";
 let activeSqlKey = "rolling_averages_and_deltas";
 let parkTrendChartInstance = null;
 let rideHistoryChartInstance = null;
+let lastLiveRefreshIso = null;
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   setupEventListeners();
-  loadDashboardData();
+  await loadDashboardData();
+  await refreshLiveBrowserWaits();
+  setInterval(refreshLiveBrowserWaits, LIVE_POLL_INTERVAL_MS);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && dashboardData) {
+      refreshLiveBrowserWaits();
+    }
+  });
 });
 
 /**
@@ -20,7 +38,6 @@ document.addEventListener("DOMContentLoaded", () => {
  */
 async function loadDashboardData() {
   try {
-    // Append cache-busting query string so visitors always get the latest commit
     const response = await fetch(`./data/wdw_dashboard.json?v=${Date.now()}`);
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}: Could not load dashboard JSON`);
@@ -44,10 +61,78 @@ async function loadDashboardData() {
 }
 
 /**
+ * Polls ThemeParks.wiki /live directly from the viewer's browser and overlays
+ * live status and standby wait times onto the current dataset.
+ */
+async function refreshLiveBrowserWaits() {
+  if (!dashboardData || !Array.isArray(dashboardData.attractions)) return;
+  if (document.visibilityState !== "visible") return;
+
+  try {
+    const payloads = await Promise.all(
+      LIVE_PARK_IDS.map(async (parkId) => {
+        const res = await fetch(`https://api.themeparks.wiki/v1/entity/${parkId}/live`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+    );
+
+    const liveByAttractionId = new Map();
+    for (const payload of payloads) {
+      for (const item of payload.liveData || []) {
+        if (item.entityType === "ATTRACTION" && item.id) {
+          const rawStatus = String(item.status || "CLOSED").toUpperCase();
+          const normalizedStatus = ["OPERATING", "DOWN", "CLOSED", "REFURBISHMENT"].includes(rawStatus)
+            ? rawStatus
+            : "CLOSED";
+
+          const standbyWait = item.queue?.STANDBY?.waitTime;
+          const waitVal =
+            normalizedStatus === "OPERATING" && standbyWait !== null && standbyWait !== undefined
+              ? Number(standbyWait) || 0
+              : 0;
+
+          liveByAttractionId.set(item.id, {
+            status: normalizedStatus,
+            wait: waitVal,
+          });
+        }
+      }
+    }
+
+    if (liveByAttractionId.size === 0) return;
+
+    dashboardData.attractions = dashboardData.attractions.map((ride) => {
+      const liveMatch = liveByAttractionId.get(ride.attraction_id);
+      if (!liveMatch) return ride;
+
+      const rollingAvg = Number(ride.rolling_avg_wait || 0);
+      const anomalyDelta =
+        liveMatch.status === "OPERATING"
+          ? Math.round((liveMatch.wait - rollingAvg) * 10) / 10
+          : 0;
+
+      return {
+        ...ride,
+        status: liveMatch.status,
+        current_wait: liveMatch.wait,
+        anomaly_delta: anomalyDelta,
+      };
+    });
+
+    lastLiveRefreshIso = new Date().toISOString();
+    updateHeaderMetadata();
+    renderKpiCards();
+    renderAttractionsTable();
+  } catch (err) {
+    console.warn("Browser live refresh skipped; showing latest SQLite export:", err);
+  }
+}
+
+/**
  * Registers click, input, and change listeners for all interactive UI controls.
  */
 function setupEventListeners() {
-  // Park selector tabs
   document.querySelectorAll(".park-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".park-btn").forEach((b) => b.classList.remove("active"));
@@ -57,12 +142,10 @@ function setupEventListeners() {
     });
   });
 
-  // Search, status filter, and sort controls
   document.getElementById("search-input").addEventListener("input", renderAttractionsTable);
   document.getElementById("status-filter").addEventListener("change", renderAttractionsTable);
   document.getElementById("sort-select").addEventListener("change", renderAttractionsTable);
 
-  // SQL Query Drawer toggles
   const sqlDrawer = document.getElementById("sql-drawer");
   const toggleSqlBtn = document.getElementById("toggle-sql-btn");
   const closeSqlBtn = document.getElementById("close-sql-btn");
@@ -77,7 +160,6 @@ function setupEventListeners() {
     toggleSqlBtn.setAttribute("aria-expanded", "false");
   });
 
-  // SQL Query Tabs inside the drawer
   document.querySelectorAll(".sql-tab").forEach((tab) => {
     tab.addEventListener("click", () => {
       document.querySelectorAll(".sql-tab").forEach((t) => t.classList.remove("active"));
@@ -87,7 +169,6 @@ function setupEventListeners() {
     });
   });
 
-  // Ride History Modal close controls
   const modal = document.getElementById("ride-modal");
   document.getElementById("close-modal-btn").addEventListener("click", () => {
     modal.classList.add("hidden");
@@ -105,12 +186,22 @@ function setupEventListeners() {
 function updateHeaderMetadata() {
   if (!dashboardData || !dashboardData.metadata) return;
 
-  const { last_updated_utc, total_db_snapshots, parks_tracked } = dashboardData.metadata;
-  const formattedTime = formatUtcTimestamp(last_updated_utc);
+  const { last_updated_utc, total_db_snapshots, after_hours_snapshots, parks_tracked } = dashboardData.metadata;
+  const badgeEl = document.getElementById("last-updated-badge");
 
-  document.getElementById("last-updated-badge").textContent = `Updated: ${formattedTime}`;
+  if (lastLiveRefreshIso) {
+    badgeEl.textContent = `Live: ${formatUtcTimestamp(lastLiveRefreshIso)} (DB: ${formatUtcTimestamp(last_updated_utc)})`;
+  } else {
+    badgeEl.textContent = `DB Updated: ${formatUtcTimestamp(last_updated_utc)}`;
+  }
+
+  const afterHoursNote =
+    typeof after_hours_snapshots === "number"
+      ? ` (${after_hours_snapshots.toLocaleString()} after-hours snapshots archived separately)`
+      : "";
+
   document.getElementById("footer-db-stats").textContent =
-    `SQLite Warehouse Stats: ${total_db_snapshots.toLocaleString()} historical snapshots stored across ${parks_tracked} theme parks.`;
+    `SQLite Warehouse Stats: ${total_db_snapshots.toLocaleString()} total snapshots stored across ${parks_tracked} theme parks${afterHoursNote}.`;
 }
 
 /**
@@ -142,14 +233,12 @@ function renderKpiCards() {
   const downRides = rides.filter((r) => r.status === "DOWN");
   const closedRides = rides.filter((r) => r.status === "CLOSED" || r.status === "REFURBISHMENT");
 
-  // Average wait among operating rides
   let avgWait = 0;
   if (operatingRides.length > 0) {
     const sum = operatingRides.reduce((acc, r) => acc + (r.current_wait || 0), 0);
     avgWait = Math.round((sum / operatingRides.length) * 10) / 10;
   }
 
-  // Longest current wait
   let maxRide = null;
   for (const ride of operatingRides) {
     if (!maxRide || ride.current_wait > maxRide.current_wait) {
@@ -193,7 +282,6 @@ function renderParkTrendChart() {
       "1c84a229-8862-4648-9c71-378ddd2c7693": { label: "Animal Kingdom", color: "#059669" },
     };
 
-    // Use Magic Kingdom timestamps as the X-axis baseline
     const firstParkKey = Object.keys(trendsByPark)[0];
     if (firstParkKey) {
       labels = trendsByPark[firstParkKey].map((pt) => formatShortTimestamp(pt.timestamp));
@@ -316,12 +404,10 @@ function renderAttractionsTable() {
 
   let rides = getParkFilteredAttractions();
 
-  // Filter by search query
   if (searchTerm) {
     rides = rides.filter((r) => r.attraction_name.toLowerCase().includes(searchTerm));
   }
 
-  // Filter by status
   if (statusFilter !== "ALL") {
     if (statusFilter === "CLOSED") {
       rides = rides.filter((r) => r.status === "CLOSED" || r.status === "REFURBISHMENT");
@@ -330,7 +416,6 @@ function renderAttractionsTable() {
     }
   }
 
-  // Sort results
   rides.sort((a, b) => {
     if (sortBy === "wait_desc") return (b.current_wait || 0) - (a.current_wait || 0);
     if (sortBy === "delta_desc") return (b.anomaly_delta || 0) - (a.anomaly_delta || 0);
@@ -425,18 +510,12 @@ window.openRideHistoryModal = function (attractionId) {
   });
 };
 
-/**
- * Helper: Returns attractions filtered by the currently selected park tab.
- */
 function getParkFilteredAttractions() {
   const all = dashboardData.attractions || [];
   if (selectedParkId === "ALL") return [...all];
   return all.filter((r) => r.park_id === selectedParkId);
 }
 
-/**
- * Helper: Formats ISO UTC string into readable local date/time.
- */
 function formatUtcTimestamp(isoString) {
   if (!isoString) return "Unknown";
   const date = new Date(isoString);
@@ -449,9 +528,6 @@ function formatUtcTimestamp(isoString) {
   });
 }
 
-/**
- * Helper: Formats ISO UTC string into compact chart axis labels.
- */
 function formatShortTimestamp(isoString) {
   if (!isoString) return "";
   const date = new Date(isoString);
@@ -463,9 +539,6 @@ function formatShortTimestamp(isoString) {
   });
 }
 
-/**
- * Helper: Prevents XSS when inserting text into HTML templates.
- */
 function escapeHtml(str) {
   if (!str) return "";
   return String(str)
