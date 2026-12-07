@@ -1,9 +1,9 @@
 name: Fetch WDW Attraction Wait Times
 
 on:
-  # Run automatically every 6 hours (at 00:00, 06:00, 12:00, and 18:00 UTC)
+  # Run automatically every 5 minutes (minimum supported GitHub Actions cron interval)
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "*/5 * * * *"
 
   # Allow manual triggering from the GitHub Actions tab
   workflow_dispatch:
@@ -30,8 +30,8 @@ jobs:
 
       - name: Commit and push updated SQLite DB and JSON snapshot
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "J. McGregor"
+          git config user.email "jmcgregor7@saddleback.edu"
           git add data/wdw_waits.db docs/data/wdw_dashboard.json
           if git diff --staged --quiet; then
             echo "No changes to commit."
@@ -39,3 +39,7 @@ jobs:
             git commit -m "chore(data): update WDW wait-time snapshots [skip ci]"
             git push
           fi
+
+      - name: Ping Healthchecks Heartbeat
+        if: success()
+        run: curl -fsS -m 10 --retry 3 "${{ secrets.HC_PING_URL }}"
