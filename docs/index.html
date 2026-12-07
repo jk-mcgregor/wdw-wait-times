@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Walt Disney World Attraction Wait-Time Pipeline & Analytics</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- Free Chart.js CDN for interactive historical trend charts -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <!-- Top Header Banner -->
+  <header class="site-header">
+    <div class="container header-content">
+      <div>
+        <h1>WDW Live Wait-Time Data Pipeline</h1>
+        <p class="subtitle">Automated SQLite &amp; GitHub Actions Telemetry Across All 4 Parks</p>
+      </div>
+      <div class="header-meta">
+        <span id="last-updated-badge" class="badge badge-info">Loading telemetry...</span>
+        <button id="toggle-sql-btn" class="btn btn-outline" aria-expanded="false">
+          Inspect SQL Queries
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Expandable SQL Query Drawer -->
+  <section id="sql-drawer" class="sql-drawer hidden" aria-label="Analytical SQL Queries">
+    <div class="container">
+      <div class="sql-drawer-header">
+        <h2>Analytical SQLite Queries Powering This Dashboard</h2>
+        <button id="close-sql-btn" class="btn btn-small">Close &times;</button>
+      </div>
+      <p class="sql-intro">
+        Every metric below is pre-computed by <code>src/pipeline.py</code> executing these exact SQL queries against <code>data/wdw_waits.db</code>:
+      </p>
+      <div class="sql-tabs">
+        <button class="sql-tab active" data-query="rolling_averages_and_deltas">Rolling Averages &amp; Deltas</button>
+        <button class="sql-tab" data-query="park_summary">Park Summary KPIs</button>
+        <button class="sql-tab" data-query="anomaly_detection">Anomaly &amp; Downtime Alerts</button>
+        <button class="sql-tab" data-query="historical_trends">Historical Park Trends</button>
+      </div>
+      <pre><code id="sql-code-display">SELECT * FROM wait_snapshots;</code></pre>
+    </div>
+  </section>
+
+  <main class="container">
+    <!-- Park Filter Selector Tabs -->
+    <nav class="park-nav" aria-label="Select Theme Park">
+      <button class="park-btn active" data-park="ALL">All 4 Parks</button>
+      <button class="park-btn" data-park="75ea578a-adc8-4116-a54d-dccb60765ef9">Magic Kingdom</button>
+      <button class="park-btn" data-park="47f90d2c-e191-4239-a466-5892ef59a88b">EPCOT</button>
+      <button class="park-btn" data-park="288747d1-8b4f-4a64-867e-ea7c9b27bad8">Hollywood Studios</button>
+      <button class="park-btn" data-park="1c84a229-8862-4648-9c71-378ddd2c7693">Animal Kingdom</button>
+    </nav>
+
+    <!-- KPI Summary Cards -->
+    <section class="kpi-grid" aria-label="Key Performance Indicators">
+      <div class="kpi-card">
+        <span class="kpi-label">Average Standby Wait</span>
+        <strong id="kpi-avg-wait" class="kpi-value">-- min</strong>
+        <span id="kpi-avg-sub" class="kpi-sub">Across operating rides</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Longest Current Wait</span>
+        <strong id="kpi-max-wait" class="kpi-value">-- min</strong>
+        <span id="kpi-max-ride" class="kpi-sub">--</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Operating Attractions</span>
+        <strong id="kpi-operating" class="kpi-value">--</strong>
+        <span id="kpi-closed-sub" class="kpi-sub">-- closed / refurb</span>
+      </div>
+      <div class="kpi-card kpi-alert">
+        <span class="kpi-label">Unexpected Downtime</span>
+        <strong id="kpi-down" class="kpi-value">--</strong>
+        <span class="kpi-sub">Rides currently DOWN</span>
+      </div>
+    </section>
+
+    <!-- Charts & Anomaly Alerts Row -->
+    <section class="analytics-grid">
+      <div class="card chart-card">
+        <div class="card-header">
+          <h2 id="trend-chart-title">Historical Park Wait-Time Trend</h2>
+          <span class="muted-text">Last 28 pipeline snapshots</span>
+        </div>
+        <div class="chart-container">
+          <canvas id="parkTrendChart"></canvas>
+        </div>
+      </div>
+
+      <div class="card anomaly-card">
+        <div class="card-header">
+          <h2>Anomaly &amp; Downtime Feed</h2>
+          <span class="muted-text">Spikes &ge; +15m vs. rolling avg</span>
+        </div>
+        <ul id="anomaly-list" class="anomaly-list">
+          <li class="muted-text">Loading anomaly alerts...</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Interactive Attraction Explorer Table -->
+    <section class="card table-section">
+      <div class="table-controls">
+        <h2>Attraction Wait Times &amp; Rolling Deltas</h2>
+        <div class="filter-group">
+          <input
+            type="search"
+            id="search-input"
+            placeholder="Search attraction name..."
+            aria-label="Search attraction name"
+          />
+          <select id="status-filter" aria-label="Filter by status">
+            <option value="ALL">All Statuses</option>
+            <option value="OPERATING">Operating Only</option>
+            <option value="DOWN">Down Only</option>
+            <option value="CLOSED">Closed / Refurb</option>
+          </select>
+          <select id="sort-select" aria-label="Sort attractions">
+            <option value="wait_desc">Sort: Longest Wait First</option>
+            <option value="delta_desc">Sort: Highest Spike Delta</option>
+            <option value="avg_desc">Sort: Highest Rolling Avg</option>
+            <option value="name_asc">Sort: Attraction Name (A-Z)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th>Attraction</th>
+              <th>Park</th>
+              <th>Status</th>
+              <th>Current Wait</th>
+              <th>Rolling Avg</th>
+              <th>Delta vs. Avg</th>
+              <th>History</th>
+            </tr>
+          </thead>
+          <tbody id="attractions-tbody">
+            <tr>
+              <td colspan="7" class="center-text">Loading attraction data...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Individual Attraction History Modal -->
+  <div id="ride-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-ride-title">
+    <div class="modal-content">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-ride-title">Attraction History</h3>
+          <p id="modal-ride-subtitle" class="muted-text"></p>
+        </div>
+        <button id="close-modal-btn" class="btn btn-small">Close &times;</button>
+      </div>
+      <div class="modal-chart-container">
+        <canvas id="rideHistoryChart"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer with Required Legal Disclaimer -->
+  <footer class="site-footer">
+    <div class="container">
+      <p>
+        <strong>Disclaimer:</strong> This is an independent educational and portfolio data engineering project.
+        It is not affiliated with, endorsed by, or connected to The Walt Disney Company.
+        Live telemetry sourced from the public <a href="https://themeparks.wiki" target="_blank" rel="noopener">ThemeParks.wiki API</a>.
+      </p>
+      <p id="footer-db-stats" class="muted-text"></p>
+    </div>
+  </footer>
+</body>
+</html>
