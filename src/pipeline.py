@@ -2,13 +2,14 @@
 Walt Disney World Attraction Wait-Time ETL Pipeline & Analytics Exporter.
 
 This script performs three main steps:
-1. EXTRACT: Fetches live attraction data for all 4 Walt Disney World theme parks
-   from the free ThemeParks.wiki v1 REST API with retry logic and error handling.
+1. EXTRACT: Fetches live attraction data and schedule windows for all 4 Walt
+   Disney World theme parks from the free ThemeParks.wiki v1 REST API with
+   retry logic and error handling.
 2. LOAD: Normalizes and stores parks, attractions, and timestamped wait-time
-   snapshots in a local SQLite3 relational database (data/wdw_waits.db).
-3. ANALYZE & EXPORT: Runs analytical SQL queries (rolling averages, top longest
-   waits, and anomaly detection) and saves a compact JSON file for the static
-   GitHub Pages web dashboard (docs/data/wdw_dashboard.json).
+   snapshots (tagged as REGULAR or AFTER_HOURS per park) in SQLite3
+   (data/wdw_waits.db), skipping closed parks with no operating attractions.
+3. ANALYZE & EXPORT: Runs analytical SQL queries over REGULAR snapshots and
+   exports a compact JSON file for GitHub Pages (docs/data/wdw_dashboard.json).
 
 Zero external dependencies: Uses only the Python 3 standard library.
 """
@@ -22,12 +23,12 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------------------
 # Configuration & Constants
 # ---------------------------------------------------------------------------
 
-# Configure clean, timestamped console logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -35,12 +36,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Resolve project paths relative to this script's location
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "data" / "wdw_waits.db"
 JSON_OUTPUT_PATH = PROJECT_ROOT / "docs" / "data" / "wdw_dashboard.json"
 
-# Official ThemeParks.wiki Entity UUIDs for the 4 Walt Disney World theme parks
+EASTERN_TZ = ZoneInfo("America/New_York")
+
 WDW_PARKS: List[Dict[str, str]] = [
     {
         "park_id": "75ea578a-adc8-4116-a54d-dccb60765ef9",
@@ -64,7 +65,8 @@ WDW_PARKS: List[Dict[str, str]] = [
     },
 ]
 
-API_BASE_URL = "https://api.themeparks.wiki/v1/entity/{entity_id}/live"
+LIVE_API_URL = "https://api.themeparks.wiki/v1/entity/{entity_id}/live"
+SCHEDULE_API_URL = "https://api.themeparks.wiki/v1/entity/{entity_id}/schedule"
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_RETRIES = 3
 RETRY_BACKOFF_SECONDS = 2
@@ -74,20 +76,19 @@ RETRY_BACKOFF_SECONDS = 2
 # Step 1: Extract (HTTP Client with Retries & Graceful Fallback)
 # ---------------------------------------------------------------------------
 
-def fetch_park_live_data(park_id: str, park_name: str) -> Optional[Dict[str, Any]]:
+def fetch_json_with_retries(url: str, label: str) -> Optional[Dict[str, Any]]:
     """
-    Fetches live entity data from ThemeParks.wiki with exponential backoff retries.
+    Fetches JSON from ThemeParks.wiki with exponential backoff retries.
     Returns parsed JSON dictionary on success, or None if all retries fail.
     """
-    url = API_BASE_URL.format(entity_id=park_id)
     headers = {
-        "User-Agent": "WDW-WaitTimes-Portfolio-Pipeline/1.0 (Educational Project)",
+        "User-Agent": "WDW-WaitTimes-Portfolio-Pipeline/1.1 (Educational Project)",
         "Accept": "application/json",
     }
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            logger.info("Fetching %s (Attempt %d/%d)...", park_name, attempt, MAX_RETRIES)
+            logger.info("Fetching %s (Attempt %d/%d)...", label, attempt, MAX_RETRIES)
             req = urllib.request.Request(url, headers=headers, method="GET")
 
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as response:
@@ -99,18 +100,87 @@ def fetch_park_live_data(park_id: str, park_name: str) -> Optional[Dict[str, Any
 
                 raw_body = response.read().decode("utf-8")
                 data = json.loads(raw_body)
-                logger.info("Successfully fetched %s.", park_name)
+                logger.info("Successfully fetched %s.", label)
                 return data
 
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
-            logger.warning("Attempt %d failed for %s: %s", attempt, park_name, exc)
+            logger.warning("Attempt %d failed for %s: %s", attempt, label, exc)
             if attempt < MAX_RETRIES:
                 sleep_duration = RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1))
                 logger.info("Waiting %d seconds before retrying...", sleep_duration)
                 time.sleep(sleep_duration)
             else:
-                logger.error("All %d attempts failed for %s. Skipping park.", MAX_RETRIES, park_name)
+                logger.error("All %d attempts failed for %s.", MAX_RETRIES, label)
 
+    return None
+
+
+def parse_iso_timestamp(ts_str: Optional[str]) -> Optional[datetime]:
+    """Parses ISO-8601 timestamps (including trailing 'Z') into timezone-aware datetimes."""
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        normalized = ts_str.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def has_operating_attractions(live_payload: Dict[str, Any]) -> bool:
+    """Returns True if at least one ATTRACTION in liveData has status OPERATING."""
+    for item in live_payload.get("liveData", []):
+        if item.get("entityType") == "ATTRACTION" and str(item.get("status", "")).upper() == "OPERATING":
+            return True
+    return False
+
+
+def classify_park_session(
+    schedule_payload: Optional[Dict[str, Any]],
+    live_payload: Dict[str, Any],
+    now_utc: datetime,
+) -> Optional[str]:
+    """
+    Determines whether a park is currently in a 'REGULAR' operating window,
+    an 'AFTER_HOURS' event/extra-hours window, or closed (returns None).
+    """
+    any_operating = has_operating_attractions(live_payload)
+    entries = schedule_payload.get("schedule", []) if isinstance(schedule_payload, dict) else []
+
+    in_regular_window = False
+    in_after_hours_window = False
+
+    for entry in entries:
+        start_dt = parse_iso_timestamp(entry.get("openingTime"))
+        end_dt = parse_iso_timestamp(entry.get("closingTime"))
+        if not start_dt or not end_dt:
+            continue
+
+        if start_dt <= now_utc <= end_dt:
+            entry_type = str(entry.get("type", "")).upper()
+            description = str(entry.get("description", "")).lower()
+
+            is_event_or_extra = (
+                entry_type in {"TICKETED_EVENT", "EXTRA_HOURS", "PRIVATE_EVENT", "SPECIAL_EVENT"}
+                or "party" in description
+                or "jollywood" in description
+                or "very merry" in description
+                or "extended evening" in description
+            )
+
+            if is_event_or_extra:
+                in_after_hours_window = True
+            elif entry_type == "OPERATING":
+                in_regular_window = True
+
+    if in_regular_window:
+        return "REGULAR"
+    if in_after_hours_window:
+        return "AFTER_HOURS"
+    if any_operating:
+        return "AFTER_HOURS"
     return None
 
 
@@ -120,14 +190,12 @@ def fetch_park_live_data(park_id: str, park_name: str) -> Optional[Dict[str, Any
 
 def init_database(conn: sqlite3.Connection) -> None:
     """
-    Creates normalized relational tables and indexes if they do not exist.
+    Creates normalized relational tables and indexes if they do not exist,
+    and safely adds session_type if upgrading an existing database.
     """
     cursor = conn.cursor()
-
-    # Enable foreign key enforcement in SQLite
     cursor.execute("PRAGMA foreign_keys = ON;")
 
-    # Table 1: Parks master table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS parks (
             park_id TEXT PRIMARY KEY,
@@ -136,7 +204,6 @@ def init_database(conn: sqlite3.Connection) -> None:
         );
     """)
 
-    # Table 2: Attractions dimension table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS attractions (
             attraction_id TEXT PRIMARY KEY,
@@ -149,7 +216,6 @@ def init_database(conn: sqlite3.Connection) -> None:
         );
     """)
 
-    # Table 3: Timestamped wait-time fact table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS wait_snapshots (
             snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -157,11 +223,16 @@ def init_database(conn: sqlite3.Connection) -> None:
             recorded_at_utc TEXT NOT NULL,
             status TEXT NOT NULL,
             wait_minutes INTEGER,
+            session_type TEXT NOT NULL DEFAULT 'REGULAR',
             FOREIGN KEY (attraction_id) REFERENCES attractions (attraction_id)
         );
     """)
 
-    # Indexes to keep analytical queries fast as data grows
+    cursor.execute("PRAGMA table_info(wait_snapshots);")
+    existing_columns = {row[1] for row in cursor.fetchall()}
+    if "session_type" not in existing_columns:
+        cursor.execute("ALTER TABLE wait_snapshots ADD COLUMN session_type TEXT NOT NULL DEFAULT 'REGULAR';")
+
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_snapshots_attraction_time
         ON wait_snapshots (attraction_id, recorded_at_utc DESC);
@@ -169,6 +240,10 @@ def init_database(conn: sqlite3.Connection) -> None:
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_snapshots_recorded_at
         ON wait_snapshots (recorded_at_utc DESC);
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_snapshots_session_type
+        ON wait_snapshots (session_type, recorded_at_utc DESC);
     """)
 
     conn.commit()
@@ -179,14 +254,14 @@ def store_park_snapshot(
     park_meta: Dict[str, str],
     api_payload: Dict[str, Any],
     batch_timestamp_utc: str,
+    session_type: str,
 ) -> int:
     """
-    Upserts park/attraction metadata and inserts new wait-time snapshot rows.
-    Returns the number of attraction records processed.
+    Upserts park/attraction metadata and inserts new wait-time snapshot rows
+    tagged with session_type ('REGULAR' or 'AFTER_HOURS').
     """
     cursor = conn.cursor()
 
-    # 1. Upsert park record
     cursor.execute(
         """
         INSERT INTO parks (park_id, park_name, short_name)
@@ -202,9 +277,7 @@ def store_park_snapshot(
     inserted_count = 0
 
     for item in live_entities:
-        # Filter strictly for rides/attractions (exclude restaurants, shows without queues, etc.)
-        entity_type = item.get("entityType", "")
-        if entity_type != "ATTRACTION":
+        if item.get("entityType", "") != "ATTRACTION":
             continue
 
         attraction_id = item.get("id")
@@ -214,7 +287,6 @@ def store_park_snapshot(
         if not attraction_id:
             continue
 
-        # Extract standby wait time in minutes if available
         wait_minutes: Optional[int] = None
         queue_data = item.get("queue", {})
         if isinstance(queue_data, dict):
@@ -225,11 +297,9 @@ def store_park_snapshot(
                 except (ValueError, TypeError):
                     wait_minutes = None
 
-        # Normalize status values to standard categories
         if status not in {"OPERATING", "DOWN", "CLOSED", "REFURBISHMENT"}:
             status = "CLOSED"
 
-        # 2. Upsert attraction metadata
         cursor.execute(
             """
             INSERT INTO attractions (attraction_id, park_id, name, entity_type, first_seen_utc, last_seen_utc)
@@ -238,16 +308,15 @@ def store_park_snapshot(
                 name = excluded.name,
                 last_seen_utc = excluded.last_seen_utc;
             """,
-            (attraction_id, park_meta["park_id"], name, entity_type, batch_timestamp_utc, batch_timestamp_utc),
+            (attraction_id, park_meta["park_id"], name, "ATTRACTION", batch_timestamp_utc, batch_timestamp_utc),
         )
 
-        # 3. Insert point-in-time snapshot
         cursor.execute(
             """
-            INSERT INTO wait_snapshots (attraction_id, recorded_at_utc, status, wait_minutes)
-            VALUES (?, ?, ?, ?);
+            INSERT INTO wait_snapshots (attraction_id, recorded_at_utc, status, wait_minutes, session_type)
+            VALUES (?, ?, ?, ?, ?);
             """,
-            (attraction_id, batch_timestamp_utc, status, wait_minutes),
+            (attraction_id, batch_timestamp_utc, status, wait_minutes, session_type),
         )
         inserted_count += 1
 
@@ -258,14 +327,19 @@ def store_park_snapshot(
 # ---------------------------------------------------------------------------
 # Step 3: Analyze & Export (Analytical SQL Queries -> Static JSON)
 # ---------------------------------------------------------------------------
-
-# Store the exact SQL queries as constants so we can both execute them AND
-# display them inside the frontend's "Inspect SQL" drawer.
+# Dashboard analytics filter to session_type = 'REGULAR' so after-hours
+# events (including December holiday parties) remain stored in SQLite for
+# later study without skewing regular park metrics.
 
 SQL_LATEST_WITH_ROLLING_AVG = """
-WITH LatestTimestamp AS (
-    SELECT attraction_id, MAX(recorded_at_utc) AS max_time
+WITH RegularSnapshots AS (
+    SELECT attraction_id, recorded_at_utc, status, wait_minutes
     FROM wait_snapshots
+    WHERE session_type = 'REGULAR'
+),
+LatestTimestamp AS (
+    SELECT attraction_id, MAX(recorded_at_utc) AS max_time
+    FROM RegularSnapshots
     GROUP BY attraction_id
 ),
 RollingStats AS (
@@ -280,7 +354,7 @@ RollingStats AS (
             status,
             wait_minutes,
             ROW_NUMBER() OVER (PARTITION BY attraction_id ORDER BY recorded_at_utc DESC) AS rn
-        FROM wait_snapshots
+        FROM RegularSnapshots
     )
     WHERE rn <= 28
     GROUP BY attraction_id
@@ -300,15 +374,20 @@ SELECT
 FROM attractions a
 JOIN parks p ON a.park_id = p.park_id
 JOIN LatestTimestamp lt ON a.attraction_id = lt.attraction_id
-JOIN wait_snapshots ws ON ws.attraction_id = lt.attraction_id AND ws.recorded_at_utc = lt.max_time
+JOIN RegularSnapshots ws ON ws.attraction_id = lt.attraction_id AND ws.recorded_at_utc = lt.max_time
 LEFT JOIN RollingStats rs ON a.attraction_id = rs.attraction_id
 ORDER BY p.park_name ASC, current_wait DESC, a.name ASC;
 """.strip()
 
 SQL_PARK_SUMMARY = """
-WITH LatestTimestamp AS (
-    SELECT attraction_id, MAX(recorded_at_utc) AS max_time
+WITH RegularSnapshots AS (
+    SELECT attraction_id, recorded_at_utc, status, wait_minutes
     FROM wait_snapshots
+    WHERE session_type = 'REGULAR'
+),
+LatestTimestamp AS (
+    SELECT attraction_id, MAX(recorded_at_utc) AS max_time
+    FROM RegularSnapshots
     GROUP BY attraction_id
 )
 SELECT
@@ -324,7 +403,7 @@ SELECT
 FROM parks p
 JOIN attractions a ON p.park_id = a.park_id
 JOIN LatestTimestamp lt ON a.attraction_id = lt.attraction_id
-JOIN wait_snapshots ws ON ws.attraction_id = lt.attraction_id AND ws.recorded_at_utc = lt.max_time
+JOIN RegularSnapshots ws ON ws.attraction_id = lt.attraction_id AND ws.recorded_at_utc = lt.max_time
 GROUP BY p.park_id, p.park_name, p.short_name
 ORDER BY avg_wait_minutes DESC;
 """.strip()
@@ -339,20 +418,27 @@ SELECT
 FROM wait_snapshots ws
 JOIN attractions a ON ws.attraction_id = a.attraction_id
 JOIN parks p ON a.park_id = p.park_id
-WHERE ws.recorded_at_utc IN (
-    SELECT DISTINCT recorded_at_utc
-    FROM wait_snapshots
-    ORDER BY recorded_at_utc DESC
-    LIMIT 28
-)
+WHERE ws.session_type = 'REGULAR'
+  AND ws.recorded_at_utc IN (
+      SELECT DISTINCT recorded_at_utc
+      FROM wait_snapshots
+      WHERE session_type = 'REGULAR'
+      ORDER BY recorded_at_utc DESC
+      LIMIT 28
+  )
 GROUP BY p.park_id, p.park_name, ws.recorded_at_utc
 ORDER BY ws.recorded_at_utc ASC;
 """.strip()
 
 SQL_ANOMALY_ALERTS = """
-WITH LatestTimestamp AS (
-    SELECT attraction_id, MAX(recorded_at_utc) AS max_time
+WITH RegularSnapshots AS (
+    SELECT attraction_id, recorded_at_utc, status, wait_minutes
     FROM wait_snapshots
+    WHERE session_type = 'REGULAR'
+),
+LatestTimestamp AS (
+    SELECT attraction_id, MAX(recorded_at_utc) AS max_time
+    FROM RegularSnapshots
     GROUP BY attraction_id
 ),
 RollingStats AS (
@@ -365,7 +451,7 @@ RollingStats AS (
             status,
             wait_minutes,
             ROW_NUMBER() OVER (PARTITION BY attraction_id ORDER BY recorded_at_utc DESC) AS rn
-        FROM wait_snapshots
+        FROM RegularSnapshots
     )
     WHERE rn <= 28
     GROUP BY attraction_id
@@ -380,7 +466,7 @@ SELECT
 FROM attractions a
 JOIN parks p ON a.park_id = p.park_id
 JOIN LatestTimestamp lt ON a.attraction_id = lt.attraction_id
-JOIN wait_snapshots ws ON ws.attraction_id = lt.attraction_id AND ws.recorded_at_utc = lt.max_time
+JOIN RegularSnapshots ws ON ws.attraction_id = lt.attraction_id AND ws.recorded_at_utc = lt.max_time
 LEFT JOIN RollingStats rs ON a.attraction_id = rs.attraction_id
 WHERE ws.status = 'DOWN'
    OR (ws.status = 'OPERATING' AND (ws.wait_minutes - COALESCE(rs.avg_wait, 0)) >= 15)
@@ -398,19 +484,15 @@ def export_dashboard_json(conn: sqlite3.Connection, batch_timestamp_utc: str) ->
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
-    # 1. Park-level summary KPIs
     cursor.execute(SQL_PARK_SUMMARY)
     park_summaries = [dict(row) for row in cursor.fetchall()]
 
-    # 2. All attractions with rolling averages and anomaly deltas
     cursor.execute(SQL_LATEST_WITH_ROLLING_AVG)
     attractions = [dict(row) for row in cursor.fetchall()]
 
-    # 3. Historical park trend series (last 28 snapshots ~ 7 days at 6-hour intervals)
     cursor.execute(SQL_HISTORICAL_TRENDS)
     trend_rows = [dict(row) for row in cursor.fetchall()]
 
-    # Organize trends by park_id for easy Chart.js rendering
     trends_by_park: Dict[str, List[Dict[str, Any]]] = {}
     for row in trend_rows:
         pid = row["park_id"]
@@ -422,11 +504,9 @@ def export_dashboard_json(conn: sqlite3.Connection, batch_timestamp_utc: str) ->
             "peak_wait": row["peak_wait"] if row["peak_wait"] is not None else 0,
         })
 
-    # 4. Anomaly & downtime alerts
     cursor.execute(SQL_ANOMALY_ALERTS)
     anomalies = [dict(row) for row in cursor.fetchall()]
 
-    # 5. Individual ride history (last 14 snapshots per ride for modal/chart inspection)
     cursor.execute("""
         SELECT
             attraction_id,
@@ -441,6 +521,7 @@ def export_dashboard_json(conn: sqlite3.Connection, batch_timestamp_utc: str) ->
                 wait_minutes,
                 ROW_NUMBER() OVER (PARTITION BY attraction_id ORDER BY recorded_at_utc DESC) AS rn
             FROM wait_snapshots
+            WHERE session_type = 'REGULAR'
         )
         WHERE rn <= 14
         ORDER BY attraction_id, recorded_at_utc ASC;
@@ -456,14 +537,17 @@ def export_dashboard_json(conn: sqlite3.Connection, batch_timestamp_utc: str) ->
             "wait_minutes": row["wait_minutes"],
         })
 
-    # Total database snapshot count
     cursor.execute("SELECT COUNT(*) AS total_rows FROM wait_snapshots;")
     total_db_snapshots = cursor.fetchone()["total_rows"]
+
+    cursor.execute("SELECT COUNT(*) AS after_hours_rows FROM wait_snapshots WHERE session_type = 'AFTER_HOURS';")
+    after_hours_snapshots = cursor.fetchone()["after_hours_rows"]
 
     payload = {
         "metadata": {
             "last_updated_utc": batch_timestamp_utc,
             "total_db_snapshots": total_db_snapshots,
+            "after_hours_snapshots": after_hours_snapshots,
             "parks_tracked": len(WDW_PARKS),
         },
         "park_summaries": park_summaries,
@@ -491,8 +575,14 @@ def export_dashboard_json(conn: sqlite3.Connection, batch_timestamp_utc: str) ->
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    batch_timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    logger.info("Starting WDW Wait-Time Pipeline run at %s", batch_timestamp_utc)
+    now_utc = datetime.now(timezone.utc)
+    now_eastern = now_utc.astimezone(EASTERN_TZ)
+    batch_timestamp_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    logger.info(
+        "Starting WDW Wait-Time Pipeline run at %s (%s ET)",
+        batch_timestamp_utc,
+        now_eastern.strftime("%Y-%m-%d %H:%M"),
+    )
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
@@ -500,28 +590,45 @@ def main() -> None:
     try:
         init_database(conn)
 
-        successful_parks = 0
+        active_parks = 0
+        skipped_closed_parks = 0
         total_records = 0
 
         for park in WDW_PARKS:
-            live_data = fetch_park_live_data(park["park_id"], park["park_name"])
-            if live_data is not None:
-                count = store_park_snapshot(conn, park, live_data, batch_timestamp_utc)
-                total_records += count
-                successful_parks += 1
-                logger.info("Stored %d attraction snapshots for %s.", count, park["park_name"])
-            else:
-                logger.warning("Skipping database insert for %s due to API unavailability.", park["park_name"])
+            live_data = fetch_json_with_retries(
+                LIVE_API_URL.format(entity_id=park["park_id"]),
+                f"{park['park_name']} (/live)",
+            )
+            if live_data is None:
+                logger.warning("Skipping %s due to /live API unavailability.", park["park_name"])
+                continue
 
-        if successful_parks == 0:
-            logger.warning("No parks could be fetched during this run. Re-exporting existing DB data.")
+            schedule_data = fetch_json_with_retries(
+                SCHEDULE_API_URL.format(entity_id=park["park_id"]),
+                f"{park['park_name']} (/schedule)",
+            )
 
-        # Always export JSON so the dashboard reflects the latest available database state
+            session_type = classify_park_session(schedule_data, live_data, now_utc)
+            if session_type is None:
+                skipped_closed_parks += 1
+                logger.info("%s is currently closed with no operating rides; skipping DB insert.", park["park_name"])
+                continue
+
+            count = store_park_snapshot(conn, park, live_data, batch_timestamp_utc, session_type)
+            total_records += count
+            active_parks += 1
+            logger.info(
+                "Stored %d %s attraction snapshots for %s.",
+                count,
+                session_type,
+                park["park_name"],
+            )
+
         export_dashboard_json(conn, batch_timestamp_utc)
         logger.info(
-            "Pipeline completed: %d/%d parks updated, %d new snapshots recorded.",
-            successful_parks,
-            len(WDW_PARKS),
+            "Pipeline completed: %d active parks recorded, %d closed parks skipped, %d new snapshots.",
+            active_parks,
+            skipped_closed_parks,
             total_records,
         )
 
