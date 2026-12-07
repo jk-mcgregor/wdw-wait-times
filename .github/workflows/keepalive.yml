@@ -1,0 +1,17 @@
+name: Keep Scheduled Workflows Active
+
+on:
+  schedule:
+    - cron: "0 12 1 * *"
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-enable WDW Wait-Time Workflow
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_KEEPALIVE_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api -X PUT "repos/$REPO/actions/workflows/fetch_waits.yml/enable"
