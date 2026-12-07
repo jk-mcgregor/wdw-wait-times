@@ -5,13 +5,30 @@ on:
     - cron: "0 12 1 * *"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   keepalive:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository with PAT
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.WORKFLOW_KEEPALIVE_TOKEN }}
+
       - name: Re-enable WDW Wait-Time Workflow
         env:
           GH_TOKEN: ${{ secrets.WORKFLOW_KEEPALIVE_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           gh api -X PUT "repos/$REPO/actions/workflows/fetch_waits.yml/enable"
+
+      - name: Record keepalive heartbeat commit to reset 60-day timer
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .keepalive
+          git config user.name "J. McGregor"
+          git config user.email "jmcgregor7@saddleback.edu"
+          git add .keepalive
+          git commit -m "chore: monthly keepalive heartbeat [skip ci]"
+          git push
