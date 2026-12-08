@@ -3,11 +3,30 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Walt Disney World Attraction Wait-Time Pipeline & Analytics</title>
+  <title>Walt Disney World Attraction Wait-Time Pipeline &amp; Analytics</title>
   <link rel="stylesheet" href="style.css" />
-  <!-- Free Chart.js CDN for interactive historical trend charts -->
+  <!-- Chart.js CDN for interactive historical trend charts -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
   <script src="app.js" defer></script>
+  <style>
+    .runbook-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1.25rem;
+      margin-top: 1rem;
+    }
+    .runbook-grid .card h3 {
+      margin-bottom: 0.65rem;
+      font-size: 1.05rem;
+    }
+    .runbook-grid ul {
+      padding-left: 1.2rem;
+      line-height: 1.55;
+    }
+    .runbook-grid li {
+      margin-bottom: 0.5rem;
+    }
+  </style>
 </head>
 <body>
   <!-- Top Header Banner -->
@@ -19,8 +38,11 @@
       </div>
       <div class="header-meta">
         <span id="last-updated-badge" class="badge badge-info">Loading telemetry...</span>
-        <button id="toggle-sql-btn" class="btn btn-outline" aria-expanded="false">
+        <button id="toggle-sql-btn" class="btn btn-outline" aria-expanded="false" aria-controls="sql-drawer">
           Inspect SQL Queries
+        </button>
+        <button id="toggle-runbook-btn" class="btn btn-outline" aria-expanded="false" aria-controls="runbook-drawer">
+          Runbook &amp; Repro
         </button>
       </div>
     </div>
@@ -43,6 +65,39 @@
         <button class="sql-tab" data-query="historical_trends">Historical Park Trends</button>
       </div>
       <pre><code id="sql-code-display">SELECT * FROM wait_snapshots;</code></pre>
+    </div>
+  </section>
+
+  <!-- Expandable Runbook & Repro Notes Drawer -->
+  <section id="runbook-drawer" class="sql-drawer hidden" aria-label="Runbook and Repro Notes">
+    <div class="container">
+      <div class="sql-drawer-header">
+        <h2>Runbook &amp; Repro Notes</h2>
+        <button id="close-runbook-btn" class="btn btn-small" aria-label="Close Runbook &amp; Repro Notes">Close &times;</button>
+      </div>
+      <p class="sql-intro">
+        Verification steps to reproduce a local pipeline run, validate SQLite idempotency, and troubleshoot operational edge cases:
+      </p>
+      <div class="runbook-grid">
+        <div class="card">
+          <h3>Repro &amp; Verification</h3>
+          <ul>
+            <li><strong>Runtime check:</strong> Confirm Python 3.11+ is available; <code>src/pipeline.py</code> relies solely on the Python standard library with zero external runtime dependencies.</li>
+            <li><strong>Isolated dry run:</strong> Point the pipeline at a temporary SQLite copy (for example, in <code>/tmp</code>) during local verification so <code>data/wdw_waits.db</code> remains clean.</li>
+            <li><strong>Idempotency check:</strong> Re-run against the same snapshot timestamp and confirm table row counts do not duplicate.</li>
+            <li><strong>Local dashboard preview:</strong> Serve the static site over local HTTP (such as <code>python3 -m http.server 8080</code>) and check the browser console for path or Chart.js errors.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Runbook &amp; Troubleshooting</h3>
+          <ul>
+            <li><strong>Malformed API payloads:</strong> Guard field lookups with <code>.get()</code> and safe numeric coercion; log malformed records and skip them rather than failing the full park snapshot.</li>
+            <li><strong>Timezone boundaries:</strong> Persist standardized UTC timestamps and format UI labels consistently for Walt Disney World (<code>America/New_York</code>).</li>
+            <li><strong>GitHub Actions schedule variance:</strong> Keep <code>workflow_dispatch</code> enabled for manual runs if scheduled cron jobs experience queue delays or pause on inactive repositories.</li>
+            <li><strong>Stale dashboard metrics:</strong> Confirm the workflow committed an updated <code>docs/data/wdw_dashboard.json</code> file, then perform a hard refresh (<code>Ctrl+Shift+R</code> or <code>Cmd+Shift+R</code>) in the browser.</li>
+          </ul>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -179,5 +234,31 @@
       <p id="footer-db-stats" class="muted-text"></p>
     </div>
   </footer>
+
+  <script>
+    (function () {
+      const toggleBtn = document.getElementById('toggle-runbook-btn');
+      const closeBtn = document.getElementById('close-runbook-btn');
+      const drawer = document.getElementById('runbook-drawer');
+      const sqlDrawer = document.getElementById('sql-drawer');
+      const sqlToggleBtn = document.getElementById('toggle-sql-btn');
+      if (!toggleBtn || !closeBtn || !drawer) return;
+
+      function setOpen(isOpen) {
+        drawer.classList.toggle('hidden', !isOpen);
+        toggleBtn.setAttribute('aria-expanded', String(isOpen));
+        if (isOpen && sqlDrawer && !sqlDrawer.classList.contains('hidden')) {
+          sqlDrawer.classList.add('hidden');
+          if (sqlToggleBtn) sqlToggleBtn.setAttribute('aria-expanded', 'false');
+        }
+      }
+
+      toggleBtn.addEventListener('click', () => {
+        setOpen(drawer.classList.contains('hidden'));
+      });
+
+      closeBtn.addEventListener('click', () => setOpen(false));
+    })();
+  </script>
 </body>
 </html>
