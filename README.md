@@ -1,6 +1,6 @@
 # Walt Disney World Attraction Wait-Time Pipeline & Dashboard
 
-An automated, zero-cost ($0/month) data engineering pipeline and interactive web dashboard that collects, stores, and analyzes live attraction wait times across all four Walt Disney World theme parks (Magic Kingdom, EPCOT, Hollywood Studios, and Animal Kingdom).
+An automated data pipeline and interactive web dashboard that ingests, stores, and analyzes live attraction wait times across all four Walt Disney World theme parks (Magic Kingdom, EPCOT, Hollywood Studios, and Animal Kingdom).
 
 > **Disclaimer:** This is an independent educational and portfolio data engineering project. It is not affiliated with, endorsed by, or connected to The Walt Disney Company or any of its subsidiaries.
 
@@ -9,30 +9,47 @@ An automated, zero-cost ($0/month) data engineering pipeline and interactive web
 ## Problem -> Approach -> Engineering Trade-offs
 
 ### The Problem
-Theme park wait times fluctuate dynamically throughout the day due to crowd surges, weather, and ride downtime. Tracking historical trends and detecting sudden wait-time anomalies usually requires paying for cloud databases (like AWS RDS), backend servers (like Heroku or Render), and scheduled cron services.
+Theme park wait times fluctuate throughout the day due to crowd surges, weather, and ride downtime. Tracking historical trends and surfacing sudden wait-time anomalies typically requires managing a persistent database instance, an application server, and separate job-scheduling infrastructure.
 
 ### The Approach
-This project implements a **Git-Backed Serverless Architecture**:
-1. **Extract & Load:** A zero-dependency Python script (`src/pipeline.py`) queries the free, keyless ThemeParks.wiki REST API every 6 hours via GitHub Actions.
-2. **Relational Storage:** Normalized park, attraction, and timestamped snapshot records are stored in a committed SQLite database (`data/wdw_waits.db`).
-3. **In-Pipeline Analytics:** The script executes analytical SQL queries (rolling averages, park-wide rankings, and anomaly deltas) and exports a compact static JSON payload (`docs/data/wdw_dashboard.json`).
-4. **Static Frontend:** GitHub Pages hosts an interactive HTML/CSS/JS dashboard that reads the pre-computed JSON file directly in the user's browser.
+This project uses a **Git-backed static-first architecture** that eliminates persistent server infrastructure:
+1. **Extract & Load:** A self-contained Python script (`src/pipeline.py`) polls the ThemeParks.wiki REST API every 6 hours via GitHub Actions.
+2. **Relational Storage:** Normalized park, attraction, and timestamped snapshot records are written to a version-controlled SQLite database (`data/wdw_waits.db`).
+3. **In-Pipeline Analytics:** During each run, the pipeline executes analytical SQL queries (rolling averages, park-wide rankings, and anomaly deltas) and serializes the results into a compact JSON payload (`docs/data/wdw_dashboard.json`).
+4. **Static Frontend:** GitHub Pages serves an HTML/CSS/JS dashboard that reads the pre-computed JSON snapshot directly in the browser.
 
 ### Engineering Trade-offs
-* **SQLite + Static JSON vs. Hosted PostgreSQL + REST API:** A live PostgreSQL server allows real-time arbitrary queries from the browser, but incurs monthly hosting fees and introduces network latency. Pre-computing SQL queries into a static JSON file guarantees **$0 hosting cost**, **zero server maintenance**, and **sub-100ms dashboard load times** via GitHub's global CDN.
-* **6-Hour Polling Interval vs. 5-Minute Polling:** Polling every 5 minutes would bloat the Git repository commit history and binary SQLite file size over time. A 6-hour schedule captures morning, afternoon, evening, and overnight states while keeping repository growth sustainable for years.
-* **Python Standard Library Only vs. `requests` / `pandas`:** Avoiding third-party `pip` packages eliminates `requirements.txt` dependency conflicts and reduces GitHub Actions runner setup time by skipping package installation steps.
+* **SQLite + Pre-Computed JSON vs. Live Database + API Server:** A hosted PostgreSQL instance supports arbitrary ad-hoc queries from the client, but adds infrastructure overhead, connection management, and network latency. Pre-computing analytical queries into a static JSON artifact keeps operational overhead minimal, eliminates server maintenance, and delivers sub-100ms dashboard loads over GitHub's CDN.
+* **6-Hour Polling Interval vs. High-Frequency Polling:** Polling every 5 minutes would rapidly inflate Git commit history and binary SQLite file size. A 6-hour cadence captures morning, afternoon, evening, and overnight operating patterns while keeping repository growth predictable and sustainable.
+* **Python Standard Library vs. Third-Party Packages:** Relying exclusively on the Python standard library avoids `requirements.txt` dependency drift and eliminates package installation steps during CI runs.
 
 ---
 
 ## System Architecture
 
-### Mermaid Diagram
 ```mermaid
 flowchart LR
     API[ThemeParks.wiki REST API] -->|HTTPS GET + Retry Logic| PY[src/pipeline.py\nPython Standard Library]
     PY -->|Upsert & Insert| DB[(data/wdw_waits.db\nSQLite3 Database)]
     DB -->|Analytical SQL Queries| PY
     PY -->|Export Compact Payload| JSON[docs/data/wdw_dashboard.json]
-    JSON -->|Git Commit & Push| REPO[GitHub Public Repository]
-    REPO -->|Deploy /docs| PAGES[GitHub Pages\nInteractive Web Dashboard]
+    JSON -->|Git Commit & Push| REPO[GitHub Repository]
+    REPO -->|Deploy /docs| PAGES[GitHub Pages\nInteractive Dashboard]
+```
+
+---
+
+## Runbook & Repro Notes
+
+### Repro & Verification
+* **Runtime check:** Confirm Python 3.11+ is installed (`python3 --version`). `src/pipeline.py` uses only the Python standard library and requires no third-party packages.
+* **Isolated dry run:** Point the pipeline at a temporary SQLite path (such as `/tmp/wdw_repro.db`) during local testing so `data/wdw_waits.db` remains clean.
+* **Idempotency check:** Re-run ingestion against the same snapshot timestamp and verify that table row counts do not duplicate.
+* **SQL & dashboard check:** Validate rolling-average and anomaly outputs, then serve `docs/` locally (`python3 -m http.server 8080 --directory docs`) and check the browser console for errors.
+
+### Runbook & Troubleshooting
+* **Malformed or missing API fields:** Guard payload lookups with `.get()` and safe numeric coercion; log malformed attraction records and skip them so valid entries from the same poll still commit.
+* **Timestamps and timezones:** Persist standardized UTC timestamps and format UI labels for `America/New_York`, verifying behavior across park open/close windows and UTC midnight rollovers.
+* **GitHub Actions schedule variance:** Scheduled cron workflows can experience queue delays or pause on inactive repositories. Keep `workflow_dispatch` enabled to allow manual runs on demand.
+* **Stale dashboard metrics:** Confirm the workflow step updating `docs/data/wdw_dashboard.json` committed cleanly, then perform a hard reload (`Ctrl+Shift+R` or `Cmd+Shift+R`) to bypass cached assets.
+* **SQLite storage growth:** Monitor `data/wdw_waits.db` file size as snapshots accumulate and ensure indexes match your lookup and rolling-window filters.
