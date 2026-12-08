@@ -9,22 +9,71 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
   <script src="app.js" defer></script>
   <style>
+    /* High-contrast Runbook & Repro drawer styling matched to the dark drawer surface */
+    .runbook-drawer {
+      background-color: #131926;
+      color: #e6edf3;
+      border-bottom: 1px solid #2b3648;
+      padding: 1.5rem 0 1.75rem;
+    }
+
+    .runbook-drawer .sql-drawer-header h2 {
+      color: #f0f6fc;
+    }
+
+    .runbook-drawer .sql-intro {
+      color: #b8c4d4;
+      margin-bottom: 1.1rem;
+    }
+
     .runbook-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
       gap: 1.25rem;
-      margin-top: 1rem;
+      margin-top: 0.5rem;
     }
-    .runbook-grid .card h3 {
-      margin-bottom: 0.65rem;
+
+    .runbook-panel {
+      background-color: #1b2434;
+      border: 1px solid #303f58;
+      border-radius: 10px;
+      padding: 1.25rem 1.35rem;
+      color: #e6edf3;
+    }
+
+    .runbook-panel h3 {
+      color: #79c0ff;
       font-size: 1.05rem;
+      margin: 0 0 0.75rem;
+      letter-spacing: 0.01em;
     }
-    .runbook-grid ul {
+
+    .runbook-panel ul {
+      margin: 0;
       padding-left: 1.2rem;
       line-height: 1.55;
+      color: #dce4ee;
     }
-    .runbook-grid li {
-      margin-bottom: 0.5rem;
+
+    .runbook-panel li {
+      margin-bottom: 0.55rem;
+    }
+
+    .runbook-panel li:last-child {
+      margin-bottom: 0;
+    }
+
+    .runbook-panel strong {
+      color: #ffffff;
+    }
+
+    .runbook-panel code {
+      background-color: #0d121c;
+      color: #9ecbff;
+      border: 1px solid #2a374d;
+      border-radius: 4px;
+      padding: 0.1rem 0.35rem;
+      font-size: 0.88em;
     }
   </style>
 </head>
@@ -69,7 +118,7 @@
   </section>
 
   <!-- Expandable Runbook & Repro Notes Drawer -->
-  <section id="runbook-drawer" class="sql-drawer hidden" aria-label="Runbook and Repro Notes">
+  <section id="runbook-drawer" class="runbook-drawer hidden" aria-label="Runbook and Repro Notes">
     <div class="container">
       <div class="sql-drawer-header">
         <h2>Runbook &amp; Repro Notes</h2>
@@ -79,20 +128,20 @@
         Verification steps to reproduce a local pipeline run, validate SQLite idempotency, and troubleshoot operational edge cases:
       </p>
       <div class="runbook-grid">
-        <div class="card">
+        <div class="runbook-panel">
           <h3>Repro &amp; Verification</h3>
           <ul>
-            <li><strong>Runtime check:</strong> Confirm Python 3.11+ is available; <code>src/pipeline.py</code> relies solely on the Python standard library with zero external runtime dependencies.</li>
-            <li><strong>Isolated dry run:</strong> Point the pipeline at a temporary SQLite copy (for example, in <code>/tmp</code>) during local verification so <code>data/wdw_waits.db</code> remains clean.</li>
-            <li><strong>Idempotency check:</strong> Re-run against the same snapshot timestamp and confirm table row counts do not duplicate.</li>
-            <li><strong>Local dashboard preview:</strong> Serve the static site over local HTTP (such as <code>python3 -m http.server 8080</code>) and check the browser console for path or Chart.js errors.</li>
+            <li><strong>Runtime check:</strong> Confirm Python 3.11+ is available; <code>src/pipeline.py</code> relies exclusively on the Python standard library with no external package dependencies.</li>
+            <li><strong>Isolated dry run:</strong> Point the pipeline at a temporary SQLite copy (for example, in <code>/tmp</code>) during testing so <code>data/wdw_waits.db</code> stays clean.</li>
+            <li><strong>Idempotency check:</strong> Re-run ingestion against the same snapshot timestamp and confirm row counts do not duplicate.</li>
+            <li><strong>Local dashboard preview:</strong> Serve the static site over local HTTP (such as <code>python3 -m http.server 8080</code>) and inspect the browser console for path or Chart.js errors.</li>
           </ul>
         </div>
-        <div class="card">
+        <div class="runbook-panel">
           <h3>Runbook &amp; Troubleshooting</h3>
           <ul>
             <li><strong>Malformed API payloads:</strong> Guard field lookups with <code>.get()</code> and safe numeric coercion; log malformed records and skip them rather than failing the full park snapshot.</li>
-            <li><strong>Timezone boundaries:</strong> Persist standardized UTC timestamps and format UI labels consistently for Walt Disney World (<code>America/New_York</code>).</li>
+            <li><strong>Timezone boundaries:</strong> Standardize stored timestamps (UTC ISO strings) and format UI labels consistently for Walt Disney World (<code>America/New_York</code>).</li>
             <li><strong>GitHub Actions schedule variance:</strong> Keep <code>workflow_dispatch</code> enabled for manual runs if scheduled cron jobs experience queue delays or pause on inactive repositories.</li>
             <li><strong>Stale dashboard metrics:</strong> Confirm the workflow committed an updated <code>docs/data/wdw_dashboard.json</code> file, then perform a hard refresh (<code>Ctrl+Shift+R</code> or <code>Cmd+Shift+R</code>) in the browser.</li>
           </ul>
@@ -131,7 +180,7 @@
       <div class="kpi-card kpi-alert">
         <span class="kpi-label">Unexpected Downtime</span>
         <strong id="kpi-down" class="kpi-value">--</strong>
-        <span class="kpi-sub">Rides currently DOWN</span>
+        <span id="kpi-sub">Rides currently DOWN</span>
       </div>
     </section>
 
@@ -262,3 +311,6 @@
   </script>
 </body>
 </html>
+```[cite: 21]
+
+<FollowUp label="Ready to move on to Project 2 (`wdw-mcp-sqlite-server`)?" query="Yes, let's update Project 2 next."/>
