@@ -29,17 +29,20 @@ jobs:
         run: python3 src/pipeline.py
 
       - name: Commit and push updated SQLite DB and JSON snapshot
+        id: commit_data
         run: |
           git config user.name "J. McGregor"
           git config user.email "jmcgregor7@saddleback.edu"
           git add data/wdw_waits.db docs/data/wdw_dashboard.json
           if git diff --staged --quiet; then
+            echo "committed=false" >> "$GITHUB_OUTPUT"
             echo "No changes to commit."
           else
             git commit -m "chore(data): update WDW wait-time snapshots [skip ci]"
             git push
+            echo "committed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Ping Healthchecks Heartbeat
-        if: success()
+        if: success() && steps.commit_data.outputs.committed == 'true'
         run: curl -fsS -m 10 --retry 3 "${{ secrets.HC_PING_URL }}"
